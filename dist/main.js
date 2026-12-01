@@ -441,6 +441,11 @@ class Field {
     ctx.fillStyle = boardBase;
     ctx.fillRect(ox, GY, FIELD_W, FIELD_H);
 
+    // lane-half tint: own lane slightly warmer/greener, enemy slightly cooler
+    // (kept low-alpha over the existing board bases so contrast stays low)
+    ctx.fillStyle = this.isPlayer ? "rgba(120, 190, 140, 0.07)" : "rgba(110, 150, 200, 0.07)";
+    ctx.fillRect(ox, GY, FIELD_W, FIELD_H);
+
     ctx.strokeStyle = "#26314a";
     ctx.lineWidth = 2;
     ctx.strokeRect(ox - 1, GY - 1, FIELD_W + 2, FIELD_H + 2);
@@ -618,7 +623,7 @@ class Game {
       const b = document.createElement("button");
       b.className = "gbtn"; b.dataset.send = id;
       const lbl = d.count > 1 ? `${d.name} ×${d.count}` : d.name;
-      b.innerHTML = `<span class="nm">${d.key} · ${lbl}</span><span class="ct">${d.cost}g · +${d.income}/s</span><span class="ds">${d.hp} hp</span>`;
+      b.innerHTML = `<span class="nm">${d.key} · ${lbl} · ${d.cost}</span><span class="ct">+${d.income}/s</span><span class="ds">${d.hp} hp</span>`;
       b.onclick = () => this.send(id);
       sb.appendChild(b);
     }
