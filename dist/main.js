@@ -48,16 +48,59 @@ const PALETTE = {
   uiGold: "#facc15",
 };
 
+// Each tower carries a 3-branch upgrade tree: tier 0 (base) -> tier 1 (a
+// branch) -> tier 2 (the branch's "leaf"). Stats in PIXELS/flat units, like
+// the base fields. AI and the player upgrade through the same trees.
 const TOWERS = {
-  gun:    { key: "1", name: "Gun",    cost: 16, range: 1.6 * CELL, dmg: 5,  interval: 0.5, splash: 0,         slow: 0,    color: "#60a5fa", desc: "Cheap single-target" },
-  frost:  { key: "2", name: "Frost",  cost: 30, range: 1.8 * CELL, dmg: 3,  interval: 0.8, splash: 0,         slow: 0.45, color: "#67e8f9", desc: "Slows 45%" },
-  splash: { key: "3", name: "Splash", cost: 44, range: 1.9 * CELL, dmg: 8,  interval: 1.2, splash: 0.9 * CELL, slow: 0,   color: "#fb923c", desc: "Area damage" },
+  gun: { key: "1", name: "Gun", cost: 16, range: 1.6 * CELL, dmg: 5, interval: 0.5, splash: 0, slow: 0, color: "#60a5fa", desc: "Cheap single-target",
+    branches: [
+      { name: "Rapid", tier: { name: "Rapid",  dmg: 5, interval: 0.32, range: 1.7 * CELL, cost: 18 }, leaf: { name: "Overclock", dmg: 6, interval: 0.26, range: 1.75 * CELL, cost: 26, desc: "Hyper fire rate" } },
+      { name: "Heavy", tier: { name: "Heavy",  dmg: 8, interval: 0.62, range: 1.6 * CELL, cost: 20 }, leaf: { name: "Striker",  dmg: 12, interval: 0.72, range: 1.7 * CELL, cost: 40, desc: "Heavy single hits" } },
+      { name: "Long",  tier: { name: "Long",   dmg: 6, interval: 0.50, range: 2.1 * CELL, cost: 16 }, leaf: { name: "Sniper",   dmg: 9, interval: 0.55, range: 2.5 * CELL, cost: 36, desc: "Extreme reach" } },
+    ] },
+  frost: { key: "2", name: "Frost", cost: 30, range: 1.8 * CELL, dmg: 3, interval: 0.8, splash: 0, slow: 0.45, color: "#67e8f9", desc: "Slows 45%",
+    branches: [
+      { name: "Deep",  tier: { name: "Deep",   dmg: 4, interval: 0.75, range: 1.9 * CELL, slow: 0.55, cost: 24 }, leaf: { name: "Glacier", dmg: 5, interval: 0.85, range: 2.05 * CELL, slow: 0.65, cost: 36, desc: "Ice-locked" } },
+      { name: "Pulse", tier: { name: "Pulse",  dmg: 4, interval: 0.55, range: 1.75 * CELL, slow: 0.50, cost: 26 }, leaf: { name: "Cryo",    dmg: 5, interval: 0.42, range: 1.85 * CELL, slow: 0.55, cost: 38, desc: "Cryo pulse" } },
+      { name: "Wide",  tier: { name: "Wide",   dmg: 4, interval: 0.85, range: 2.2 * CELL, slow: 0.50, cost: 28 }, leaf: { name: "Wall",    dmg: 5, interval: 0.90, range: 2.5 * CELL, slow: 0.55, cost: 40, desc: "Deep frozen screen" } },
+    ] },
+  splash: { key: "3", name: "Splash", cost: 44, range: 1.9 * CELL, dmg: 8, interval: 1.2, splash: 0.9 * CELL, slow: 0, color: "#fb923c", desc: "Area damage",
+    branches: [
+      { name: "Wide",  tier: { name: "Wide",   dmg: 8, interval: 1.20, range: 1.9 * CELL, splash: 1.35 * CELL, cost: 28 }, leaf: { name: "Devastator", dmg: 10, interval: 1.10, range: 2.0 * CELL, splash: 1.7 * CELL, cost: 44, desc: "Huge area blast" } },
+      { name: "Heavy", tier: { name: "Heavy",  dmg: 13, interval: 1.35, range: 1.9 * CELL, splash: 0.9 * CELL, cost: 30 }, leaf: { name: "Quake", dmg: 17, interval: 1.50, range: 2.0 * CELL, splash: 1.05 * CELL, cost: 48, desc: "Ground-shaking blast" } },
+      { name: "Rapid", tier: { name: "Rapid",  dmg: 7, interval: 0.85, range: 1.9 * CELL, splash: 0.9 * CELL, cost: 26 }, leaf: { name: "Storm", dmg: 8, interval: 0.65, range: 1.95 * CELL, splash: 1.0 * CELL, cost: 40, desc: "Rapid spray" } },
+    ] },
 };
 
+// Fresh stat objects per tower (never mutate TOWERS[*] — it is the shared,
+// read-only prototype). Tier 0 stats come from the flat fields above so the
+// panel / AI build budget / build-cost check keep working unchanged.
+function towerBaseStats(type) {
+  const T = TOWERS[type];
+  return { dmg: T.dmg, interval: T.interval, range: T.range, splash: T.splash, slow: T.slow, color: T.color, name: T.name, desc: T.desc };
+}
+function towerTierStats(type, branch, level) {
+  const T = TOWERS[type];
+  const node = level === 1 ? T.branches[branch].tier : T.branches[branch].leaf;
+  return { dmg: node.dmg, interval: node.interval, range: node.range, splash: node.splash !== undefined ? node.splash : 0, slow: node.slow !== undefined ? node.slow : 0, color: T.color, name: node.name, desc: node.desc || T.desc };
+}
+function towerUpgradeCost(type, branch, level) {
+  // level 1 = tier-1 branch cost; level 2 = leaf cost in the same branch
+  const node = level === 1 ? TOWERS[type].branches[branch].tier : TOWERS[type].branches[branch].leaf;
+  return node.cost;
+}
+function towerBranchNames(type) { return TOWERS[type].branches.map((b) => b.name); }
+
+// 7 sends in a progressive difficulty arc: cost, hp, speed, bounty and kill all
+// rise; swarm/Brawler/Phoenix carry count > 1. Keys are in the SENDS order.
 const SENDS = {
-  runner: { key: "Q", name: "Runner", cost: 12, income: 3, hp: 38, speed: 86, count: 1, bounty: 8,  kill: 4, color: "#a3e635" },
-  brute:  { key: "W", name: "Brute",  cost: 30, income: 6, hp: 140, speed: 54, count: 1, bounty: 16, kill: 8, color: "#f472b6" },
-  swarm:  { key: "E", name: "Swarm",  cost: 40, income: 10, hp: 30, speed: 78, count: 4, bounty: 6,  kill: 3, color: "#fbbf24" },
+  runner:  { key: "Q", name: "Runner",  cost: 12, income: 3,  hp: 38,  speed: 86,  count: 1, bounty: 8,  kill: 4,  color: "#a3e635" },
+  dart:    { key: "A", name: "Dart",    cost: 18, income: 3,  hp: 30,  speed: 116, count: 1, bounty: 10, kill: 6,  color: "#4ade80" },
+  brawler: { key: "S", name: "Brawler", cost: 26, income: 5,  hp: 26,  speed: 92,  count: 2, bounty: 12, kill: 7,  color: "#22d3ee" },
+  brute:   { key: "W", name: "Brute",   cost: 30, income: 6,  hp: 140, speed: 54,  count: 1, bounty: 16, kill: 8,  color: "#f472b6" },
+  swarm:   { key: "E", name: "Swarm",   cost: 40, income: 10, hp: 30,  speed: 78,  count: 4, bounty: 6,  kill: 3,  color: "#fbbf24" },
+  siege:   { key: "D", name: "Siege",   cost: 60, income: 12, hp: 230, speed: 46,  count: 1, bounty: 26, kill: 14, color: "#38bdf8" },
+  phoenix: { key: "R", name: "Phoenix", cost: 90, income: 14, hp: 42,  speed: 104, count: 1, bounty: 40, kill: 20, color: "#f97316" },
 };
 
 // Tiny seeded PRNG so the baked starfield is stable run-to-run
@@ -204,6 +247,15 @@ function drawTowerPackage(ctx, tw, cellX, cellY) {
 
   ctx.fillStyle = dark;
   chamferPath(ctx, x, y, w, h, chamfer); ctx.fill();
+
+  // tier pips — one diamond per upgraded tier (Lv 1 = base, 3 = max)
+  const tier = tw.tier || 0;
+  for (let i = 0; i < tier + 1; i++) {
+    ctx.fillStyle = i === tier ? PALETTE.traceA : "rgba(232,226,208,0.55)";
+    ctx.beginPath();
+    ctx.arc(x + w - 4 - i * 5, y + h - 4, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   ctx.fillStyle = light;
   chamferPath(ctx, x, y, w - frontDepth, h - frontDepth, chamfer); ctx.fill();
@@ -426,12 +478,45 @@ class Field {
     const def = TOWERS[type];
     if (this.towers.length >= TOWER_CAP) return false;
     if (this.gold < def.cost || !this.canBuildAt(c, r)) return false;
-    const t = { c, r, type, def, lastFire: -999, ...this.cellCenter(c, r) };
+    const t = { c, r, type, tier: 0, branch: -1, lastFire: -999, ...this.cellCenter(c, r) };
+    t.def = towerBaseStats(type);
     this.grid[c][r] = t;
     this.towers.push(t);
     this.gold -= def.cost;
     this.recompute();
     return true;
+  }
+
+  // upgrade a tower in place. Branch = which tier-1 branch to take (0/1/2) at
+  // tier 0, or ignored at tier 1 (only the same branch's leaf is available).
+  upgradeTower(tw, branch) {
+    const T = TOWERS[tw.type];
+    if (tw.tier >= 2) return false;
+    if (tw.tier === 0) {
+      if (branch === undefined || branch < 0 || branch >= T.branches.length) return false;
+      const cost = T.branches[branch].tier.cost;
+      if (this.gold < cost) return false;
+      this.gold -= cost;
+      tw.tier = 1; tw.branch = branch;
+      tw.def = towerTierStats(tw.type, branch, 1);
+      return true;
+    }
+    const br = T.branches[tw.branch];
+    const cost = br.leaf.cost;
+    if (this.gold < cost) return false;
+    this.gold -= cost;
+    tw.tier = 2;
+    tw.def = towerTierStats(tw.type, tw.branch, 2);
+    return true;
+  }
+
+  // next tier options for an existing tower — what the tray/AI should show
+  nextUpgradeOptions(tw) {
+    const T = TOWERS[tw.type];
+    if (tw.tier >= 2) return [];
+    if (tw.tier === 0) return T.branches.map((b, i) => ({ branch: i, cost: b.tier.cost, name: b.tier.name, desc: `${b.tier.name} — next tier` }));
+    const leaf = T.branches[tw.branch].leaf;
+    return [{ branch: tw.branch, cost: leaf.cost, name: leaf.name, desc: leaf.desc || leaf.name }];
   }
 
   // spawn `def.count` creeps of a send type at the top, sent by the other side.
@@ -555,6 +640,7 @@ class Game {
     this.player = new Field(PX, true);
     this.ai = new Field(AX, false);
     this.selectedTower = "gun";
+    this.selectedTowerRef = null;   // { c, r } of the specific tower the player is overhauling
     this.hover = null;
     this.state = "ready";       // ready | running | paused | won | lost
     this.gameTime = 0;          // sim-time seconds — the ONLY clock for gameplay + the timer
@@ -701,9 +787,11 @@ class Game {
     if (!el) return;
     drawChipGlyph(el.getContext("2d"), 11, 11, 14);
   }
-  selectTower(id) { this.selectedTower = id; this.refreshButtons(); }
-  deselectTower() { this.selectedTower = null; this.hover = null; this.refreshButtons(); }
+  selectTower(id) { this.selectedTower = id; this.selectedTowerRef = null; this.refreshButtons(); }
+  deselectTower() { this.selectedTower = null; this.selectedTowerRef = null; this.hover = null; this.refreshButtons(); }
+  selectTowerRef(cell) { this.selectedTowerRef = { c: cell.c, r: cell.r }; }
   refreshButtons() {
+    this.renderUpgradeTray();
     document.querySelectorAll("[data-tower]").forEach((b) => {
       const id = b.dataset.tower;
       b.classList.toggle("selected", id === this.selectedTower);
@@ -712,6 +800,43 @@ class Game {
     });
     document.querySelectorAll("[data-send]").forEach((b) => {
       b.disabled = this.state !== "running" || this.player.gold < SENDS[b.dataset.send].cost || this.gameTime < this.sendReadyAt;
+    });
+  }
+  renderUpgradeTray() {
+    const tray = document.getElementById("upgradeTray");
+    if (!tray) return;
+    const ref = this.selectedTowerRef;
+    const tw = ref && this.player.grid[ref.c][ref.r];
+    if (!tw || !this.player.grid[tw.c][tw.r]) {
+      this.selectedTowerRef = null;
+      tray.innerHTML = `<span class="tray-empty">Click a placed tower to upgrade it — Lv 1 → 2 (branch) → 3 (leaf)</span>`;
+      tray.classList.add("tray-empty-state");
+      return;
+    }
+    tray.classList.remove("tray-empty-state");
+    const T = TOWERS[tw.type];
+    const tierName = tw.tier === 0 ? T.name : tw.tier === 1 ? T.branches[tw.branch].tier.name : T.branches[tw.branch].leaf.name;
+    const options = this.player.nextUpgradeOptions(tw);
+    const pips = [1, 2, 3].map((n) => `<span class="pip ${n <= tw.tier + 1 ? "on" : ""}" aria-hidden="true"></span>`).join("");
+    let html = `<div class="tray-head"><span class="tray-name">${T.key} · ${tierName} <span class="tray-lvl">Lv ${tw.tier + 1}/3</span></span><span class="tray-pips">${pips}</span></div>`;
+    if (options.length) {
+      html += `<div class="tray-options">`;
+      for (const o of options) {
+        const afford = this.player.gold >= o.cost && this.state === "running";
+        const tierLabel = tw.tier === 0 ? "branch" : "leaf";
+        html += `<button class="tray-btn" data-branch="${o.branch}" ${afford ? "" : "disabled"} title="${o.desc}"><span class="tray-name-btn">${o.name}</span><span class="tray-cost">${o.cost}g</span><span class="tray-sub">${tierLabel} · ${o.desc}</span></button>`;
+      }
+      html += `</div>`;
+    } else {
+      html += `<div class="tray-options"><span class="tray-max">Max tier — fully upgraded</span></div>`;
+    }
+    tray.innerHTML = html;
+    html && tray.querySelectorAll(".tray-btn").forEach((b) => {
+      b.onclick = () => {
+        const branch = Number(b.dataset.branch);
+        this.player.upgradeTower(tw, branch);
+        this.refreshButtons();
+      };
     });
   }
   renderPB() { document.getElementById("pb").textContent = this.pb == null ? "PB —" : "PB " + formatTime(this.pb); }
@@ -764,7 +889,10 @@ class Game {
       const px = (e.clientX - r.left) * sx, py = (e.clientY - r.top) * sy;
       if (!this.player.inField(px, py)) return;
       const cell = this.player.cellAt(px, py);
-      if (cell && this.selectedTower) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
+      if (!cell) return;
+      const occupied = this.player.grid[cell.c][cell.r];
+      if (occupied) { this.selectTowerRef(cell); this.refreshButtons(); return; }
+      if (this.selectedTower) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
     });
     window.addEventListener("keydown", (e) => {
       const k = e.key.toLowerCase();
@@ -772,8 +900,12 @@ class Game {
       else if (k === "2") this.selectTower("frost");
       else if (k === "3") this.selectTower("splash");
       else if (k === "q") this.send("runner");
+      else if (k === "a") this.send("dart");
+      else if (k === "s") this.send("brawler");
       else if (k === "w") this.send("brute");
       else if (k === "e") this.send("swarm");
+      else if (k === "d") this.send("siege");
+      else if (k === "r") this.send("phoenix");
       else if (k === "escape") this.deselectTower();
       else if (k === "p") {
         if (this.state === "running") this.state = "paused";
@@ -806,6 +938,7 @@ class Game {
     this.aiBuildTimer -= dt;
     if (this.aiBuildTimer <= 0) {
       this.aiBuildTimer = clamp(1.6 - mins * 0.15, 0.9, 1.6);  // a touch faster as the game ramps
+      this.aiTryUpgrade();
       this.aiTryBuild();
     }
     this.aiSendTimer -= dt;
@@ -839,6 +972,32 @@ class Game {
     }
     return bestC;
   }
+  // Per-type preferred branch order (index into branches[]) for the AI.
+  // Rapid=0 for gun is the balanced play (faster fire beats harder hits);
+  // Deep=0 for frost (slow is the killer in a maze); Wide=0 for splash (area in swarms).
+  aiPreferredBranch(type) {
+    const pref = { gun: 0, frost: 0, splash: 0 };
+    return pref[type] ?? 0;
+  }
+  aiTryUpgrade() {
+    const f = this.ai;
+    if (!f.towers.length) return;
+    // pick the most fitting affordable upgrade, tier 1 then tier 2
+    let best = null;
+    for (const tw of f.towers) {
+      if (tw.tier >= 2) continue;
+      const options = f.nextUpgradeOptions(tw);
+      for (const o of options) {
+        if (f.gold < o.cost * 1.15) continue;
+        const pref = tw.tier === 1 ? 0 : this.aiPreferredBranch(tw.type) === o.branch ? 0 : (o.branch === 0 ? 1 : 2);
+        const levelCost = o.cost;
+        const key = { pref, level: tw.tier + 1, cost: levelCost, tw, branch: o.branch };
+        if (!best || key.pref < best.pref || (key.pref === best.pref && key.cost < best.cost)) best = key;
+      }
+    }
+    if (!best) return;
+    f.upgradeTower(best.tw, best.branch);
+  }
   aiTryBuild() {
     const f = this.ai;
     if (f.towers.length >= TOWER_CAP) return;   // capped: send, don't build
@@ -857,11 +1016,11 @@ class Game {
     const playerLives = this.player.lives;
     const playerTowers = this.player.towers.length;
     let want;
-    if (playerLives <= 6) want = ["swarm", "swarm", "runner", "brute"];  // player nearly dead — go all-in
-    else if (playerTowers >= 8) want = ["swarm", "runner", "brute"];      // swarm punches through
-    else if (mins < 1) want = ["runner"];
+    if (playerLives <= 6) want = ["phoenix", "siege", "swarm", "brute"];  // player nearly dead — all-in
+    else if (playerTowers >= 8) want = ["swarm", "brawler", "runner"];    // swarm/brawler punch through
+    else if (mins < 1) want = ["runner", "dart"];
     else if (mins < 2.2) want = ["runner", "brute"];
-    else want = ["runner", "brute", "swarm"];
+    else want = ["runner", "brute", "swarm", "siege"];
     const id = want[Math.floor(Math.random() * want.length)];
     const def = SENDS[id];
     if (f.gold >= def.cost) {
@@ -1105,6 +1264,22 @@ class Game {
     drawBatteryIcon(ctx, sx, statY, 12);
     sx += 20;
     ctx.fillText(`${Math.floor(f.gold)}   +${f.income}/s`, sx, statY);
+
+    // selected tower ring (player only) — upgrade target
+    if (f.isPlayer && this.selectedTowerRef && this.state === "running") {
+      const ref = this.selectedTowerRef;
+      const tRef = f.grid[ref.c][ref.r];
+      if (tRef) {
+        const rx = ox + ref.c * CELL, ry = GY + ref.r * CELL;
+        ctx.save();
+        ctx.strokeStyle = PALETTE.traceB;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(rx + 2, ry + 2, CELL - 4, CELL - 4);
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
 
     // build hover preview (player only) — dynamic
     if (f.isPlayer && this.hover && this.selectedTower && this.state === "running") {
