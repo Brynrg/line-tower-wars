@@ -27,8 +27,9 @@ const GY = HUD_H;              // grid origin y (both fields)
 const SPAWN_COL = (GCOLS - 1) >> 1;
 
 const START_GOLD = 60;
+const TOWER_CAP = 20;          // towers per field — beyond this, sends outweigh builds
 const SEND_COOLDOWN = 0.8;     // seconds between player sends — caps mash-rush APM
-const START_INCOME = 10;
+const START_INCOME = 9;
 const START_LIVES = 20;
 const INCOME_INTERVAL = 5;     // seconds
 const PB_KEY = "speedrungames:line-tower-wars:pb";
@@ -48,15 +49,15 @@ const PALETTE = {
 };
 
 const TOWERS = {
-  gun:    { key: "1", name: "Gun",    cost: 14, range: 1.7 * CELL, dmg: 6,  interval: 0.5, splash: 0,         slow: 0,    color: "#60a5fa", desc: "Cheap single-target" },
-  frost:  { key: "2", name: "Frost",  cost: 28, range: 1.8 * CELL, dmg: 3,  interval: 0.8, splash: 0,         slow: 0.45, color: "#67e8f9", desc: "Slows 45%" },
-  splash: { key: "3", name: "Splash", cost: 40, range: 1.9 * CELL, dmg: 9,  interval: 1.1, splash: 0.9 * CELL, slow: 0,   color: "#fb923c", desc: "Area damage" },
+  gun:    { key: "1", name: "Gun",    cost: 16, range: 1.6 * CELL, dmg: 5,  interval: 0.5, splash: 0,         slow: 0,    color: "#60a5fa", desc: "Cheap single-target" },
+  frost:  { key: "2", name: "Frost",  cost: 30, range: 1.8 * CELL, dmg: 3,  interval: 0.8, splash: 0,         slow: 0.45, color: "#67e8f9", desc: "Slows 45%" },
+  splash: { key: "3", name: "Splash", cost: 44, range: 1.9 * CELL, dmg: 8,  interval: 1.2, splash: 0.9 * CELL, slow: 0,   color: "#fb923c", desc: "Area damage" },
 };
 
 const SENDS = {
-  runner: { key: "Q", name: "Runner", cost: 12, income: 2, hp: 26, speed: 78, count: 1, bounty: 6,  kill: 3, color: "#a3e635" },
-  brute:  { key: "W", name: "Brute",  cost: 30, income: 5, hp: 92, speed: 50, count: 1, bounty: 12, kill: 6, color: "#f472b6" },
-  swarm:  { key: "E", name: "Swarm",  cost: 40, income: 8, hp: 18, speed: 70, count: 4, bounty: 4,  kill: 2, color: "#fbbf24" },
+  runner: { key: "Q", name: "Runner", cost: 12, income: 3, hp: 38, speed: 86, count: 1, bounty: 8,  kill: 4, color: "#a3e635" },
+  brute:  { key: "W", name: "Brute",  cost: 30, income: 6, hp: 140, speed: 54, count: 1, bounty: 16, kill: 8, color: "#f472b6" },
+  swarm:  { key: "E", name: "Swarm",  cost: 40, income: 10, hp: 30, speed: 78, count: 4, bounty: 6,  kill: 3, color: "#fbbf24" },
 };
 
 // Tiny seeded PRNG so the baked starfield is stable run-to-run
@@ -423,6 +424,7 @@ class Field {
 
   build(c, r, type) {
     const def = TOWERS[type];
+    if (this.towers.length >= TOWER_CAP) return false;
     if (this.gold < def.cost || !this.canBuildAt(c, r)) return false;
     const t = { c, r, type, def, lastFire: -999, ...this.cellCenter(c, r) };
     this.grid[c][r] = t;
@@ -811,8 +813,9 @@ class Game {
       // Send more often when ahead, more slowly when behind (spend on the maze)
       const ahead = this.ai.lives > this.player.lives * 1.2;
       const behind = this.ai.lives < this.player.lives * 0.8;
+      const capped = this.ai.towers.length >= TOWER_CAP;
       const base = clamp(4.5 - mins * 0.8, 1.6, 4.5);
-      this.aiSendTimer = clamp(base * (ahead ? 0.7 : behind ? 1.5 : 1), 1.4, 4.5);
+      this.aiSendTimer = clamp(base * (ahead ? 0.7 : behind ? 1.5 : 1), capped ? 1.2 : 1.4, 4.5);
       this.aiTrySend(mins);
     }
   }
@@ -838,6 +841,7 @@ class Game {
   }
   aiTryBuild() {
     const f = this.ai;
+    if (f.towers.length >= TOWER_CAP) return;   // capped: send, don't build
     // keep ~1/3 of gold as a sending reserve; build the best affordable tower
     const budget = f.gold * 0.66;
     const order = ["splash", "frost", "gun"];
