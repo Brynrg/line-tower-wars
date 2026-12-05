@@ -59,6 +59,17 @@ const SENDS = {
   swarm:  { key: "E", name: "Swarm",  cost: 40, income: 8, hp: 18, speed: 70, count: 4, bounty: 4,  kill: 2, color: "#fbbf24" },
 };
 
+// Tiny seeded PRNG so the baked starfield is stable run-to-run
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 // ---------------------------------------------------------------- helpers
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const now = () => performance.now();
@@ -249,34 +260,44 @@ function drawTowerPackage(ctx, tw, cellX, cellY) {
   ctx.beginPath(); ctx.arc(x + 3, y + 3, 1.4, 0, Math.PI * 2); ctx.fill();
 }
 
-// radial-gradient plasma blip + short fading motion trail. HP bar mechanism
-// is left byte-for-byte identical to the original (22px black-backed rect).
-function drawCreep(ctx, cr, gameTime) {
+// radial-gradient plasma blip + short fading motion trail + gentle bob. HP bar
+// mechanism is left byte-for-byte identical to the original (22px black-backed rect).
+function drawCreep(ctx, cr, gameTime, ui = gameTime) {
   const rad = 8 + (cr.maxHp > 60 ? 4 : 0);
+  const bob = Math.sin(ui * 4 + cr.x * 0.12) * 1.6;   // small vertical bob
+  const bx = cr.x, by = cr.y + bob;
 
   const trail = cr.trail || [];
   for (let i = 0; i < trail.length; i++) {
     const p = trail[i];
     const f = (i + 1) / (trail.length + 1);
-    ctx.globalAlpha = f * 0.35;
+    ctx.globalAlpha = f * 0.4;
     ctx.fillStyle = cr.color;
-    ctx.beginPath(); ctx.arc(p.x, p.y, rad * (0.35 + 0.4 * f), 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y + bob, rad * (0.35 + 0.45 * f), 0, Math.PI * 2); ctx.fill();
   }
   ctx.globalAlpha = 1;
 
-  const grad = ctx.createRadialGradient(cr.x, cr.y, 0, cr.x, cr.y, rad);
+  // outer aura, brighter while slowed
+  const slowed = gameTime < cr.slowUntil;
+  const aura = ctx.createRadialGradient(bx, by, rad * 0.4, bx, by, rad * 1.9);
+  aura.addColorStop(0, rgbaHex(cr.color, slowed ? 0.5 : 0.35));
+  aura.addColorStop(1, rgbaHex(cr.color, 0));
+  ctx.fillStyle = aura;
+  ctx.beginPath(); ctx.arc(bx, by, rad * 1.9, 0, Math.PI * 2); ctx.fill();
+
+  const grad = ctx.createRadialGradient(bx, by, 0, bx, by, rad);
   grad.addColorStop(0, lighten(cr.color, 0.55));
   grad.addColorStop(0.65, cr.color);
   grad.addColorStop(1, rgbaHex(cr.color, 0.25));
   ctx.fillStyle = grad;
-  ctx.beginPath(); ctx.arc(cr.x, cr.y, rad, 0, Math.PI * 2); ctx.fill();
-  if (gameTime < cr.slowUntil) { ctx.strokeStyle = "#67e8f9"; ctx.lineWidth = 2; ctx.stroke(); }
+  ctx.beginPath(); ctx.arc(bx, by, rad, 0, Math.PI * 2); ctx.fill();
+  if (slowed) { ctx.strokeStyle = "#67e8f9"; ctx.lineWidth = 2; ctx.stroke(); }
 
-  // hp bar — EXACT existing mechanism, untouched
+  // hp bar — EXACT existing mechanism, untouched (tracks the bob)
   const w = 22, hpf = clamp(cr.hp / cr.maxHp, 0, 1);
-  ctx.fillStyle = "#000"; ctx.fillRect(cr.x - w / 2, cr.y - rad - 7, w, 4);
+  ctx.fillStyle = "#000"; ctx.fillRect(bx - w / 2, by - rad - 7, w, 4);
   ctx.fillStyle = hpf > 0.5 ? "#4ade80" : hpf > 0.25 ? "#facc15" : "#f87171";
-  ctx.fillRect(cr.x - w / 2, cr.y - rad - 7, w * hpf, 4);
+  ctx.fillRect(bx - w / 2, by - rad - 7, w * hpf, 4);
 }
 
 // ---------------------------------------------------------------- projectiles + fx
@@ -316,7 +337,7 @@ function makeMuzzleFlash(x, y, tx, ty) {
 }
 // short-circuit death burst: 5-8 spark fragments + one bright flash frame
 function makeSparkBurst(x, y, color) {
-  const n = 5 + Math.floor(Math.random() * 4);
+  const n = 8 + Math.floor(Math.random() * 5);
   const segs = [];
   for (let i = 0; i < n; i++) {
     const a = Math.random() * Math.PI * 2;
@@ -337,6 +358,7 @@ class Field {
     this.gold = START_GOLD;
     this.income = START_INCOME;
     this.lives = START_LIVES;
+    this.leakFlash = 0;       // red inner-border flash on the leaked side
     this.dist = null;         // flow field distances to exit
     this.recompute();
     // static board layer (tier 1) — painted once by renderStatic(), blitted per frame
@@ -534,11 +556,13 @@ class Game {
     this.hover = null;
     this.state = "ready";       // ready | running | paused | won | lost
     this.gameTime = 0;          // sim-time seconds — the ONLY clock for gameplay + the timer
+    this.uiTime = 0;            // wall-clock-ish seconds — drives idle animation
     this.elapsed = 0;
     this.last = now();
     this.incomeTimer = INCOME_INTERVAL;
     this.aiBuildTimer = 2;
     this.aiSendTimer = 4;
+    this.sendReadyAt = 0;        // sim-time seconds; safe to read before any run starts
     this.pb = loadPB();
 
     this.bullets = [];          // transient bolt polylines
@@ -556,8 +580,28 @@ class Game {
     const c = document.createElement("canvas");
     c.width = this.canvas.width; c.height = this.canvas.height;
     const actx = c.getContext("2d");
-    actx.fillStyle = PALETTE.bezel;
+    // deep space bezel with a faint vertical gradient + soft nebula blobs
+    const bg = actx.createLinearGradient(0, 0, 0, c.height);
+    bg.addColorStop(0, "#070b14");
+    bg.addColorStop(0.55, PALETTE.bezel);
+    bg.addColorStop(1, "#04070c");
+    actx.fillStyle = bg;
     actx.fillRect(0, 0, c.width, c.height);
+    for (const [nx, ny, nr, hue] of [[0.22, 0.28, 0.5, "#1e2a44"], [0.78, 0.7, 0.45, "#2a1e3a"]]) {
+      const g = actx.createRadialGradient(c.width * nx, c.height * ny, 0, c.width * nx, c.height * ny, c.width * nr);
+      g.addColorStop(0, hue + "aa");
+      g.addColorStop(1, "rgba(5,8,10,0)");
+      actx.fillStyle = g;
+      actx.fillRect(0, 0, c.width, c.height);
+    }
+    // stable baked starfield (seeded)
+    const rng = mulberry32(20260710);
+    for (let i = 0; i < 160; i++) {
+      const x = rng() * c.width, y = rng() * c.height;
+      const r = rng() * 1.4 + 0.3, a = rng() * 0.5 + 0.15;
+      actx.fillStyle = `rgba(255,255,255,${a})`;
+      actx.beginPath(); actx.arc(x, y, r, 0, Math.PI * 2); actx.fill();
+    }
     const midx = (PX + FIELD_W + AX) / 2;
     actx.strokeStyle = "#26314a"; actx.lineWidth = 2;
     actx.beginPath(); actx.moveTo(midx, GY); actx.lineTo(midx, GY + FIELD_H); actx.stroke();
@@ -565,6 +609,26 @@ class Game {
     actx.textAlign = "center"; actx.textBaseline = "middle";
     actx.fillText("VS", midx, GY + FIELD_H / 2);
     return c;
+  }
+
+  // Ambient drifting motes — deterministic positions, driven by uiTime
+  ambientMotes() {
+    const rng = mulberry32(1337);
+    if (!this._motes) {
+      this._motes = Array.from({ length: 22 }, () => ({
+        x: rng() * 960, y: rng() * 640,
+        r: rng() * 2 + 1, drift: rng() * 0.02 + 0.01,
+        phase: rng() * Math.PI * 2, hue: rng() > 0.5 ? "#e8e2d0" : "#60a5fa",
+      }));
+    }
+    for (const m of this._motes) {
+      const t = this.uiTime * m.drift + m.phase;
+      const x = (m.x + Math.cos(t) * 30 + 960) % 960;
+      const y = (m.y + Math.sin(t * 1.3) * 26 + 640) % 640;
+      const a = 0.12 + 0.1 * Math.sin(t * 2.1);
+      this.ctx.fillStyle = rgbaHex(m.hue, Math.max(0, a));
+      this.ctx.beginPath(); this.ctx.arc(x, y, m.r, 0, Math.PI * 2); this.ctx.fill();
+    }
   }
 
   // ---- run lifecycle
@@ -636,10 +700,12 @@ class Game {
     drawChipGlyph(el.getContext("2d"), 11, 11, 14);
   }
   selectTower(id) { this.selectedTower = id; this.refreshButtons(); }
+  deselectTower() { this.selectedTower = null; this.hover = null; this.refreshButtons(); }
   refreshButtons() {
     document.querySelectorAll("[data-tower]").forEach((b) => {
       const id = b.dataset.tower;
       b.classList.toggle("selected", id === this.selectedTower);
+      b.setAttribute("aria-pressed", id === this.selectedTower ? "true" : "false");
       b.disabled = this.state === "running" && this.player.gold < TOWERS[id].cost;
     });
     document.querySelectorAll("[data-send]").forEach((b) => {
@@ -696,7 +762,7 @@ class Game {
       const px = (e.clientX - r.left) * sx, py = (e.clientY - r.top) * sy;
       if (!this.player.inField(px, py)) return;
       const cell = this.player.cellAt(px, py);
-      if (cell) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
+      if (cell && this.selectedTower) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
     });
     window.addEventListener("keydown", (e) => {
       const k = e.key.toLowerCase();
@@ -706,7 +772,7 @@ class Game {
       else if (k === "q") this.send("runner");
       else if (k === "w") this.send("brute");
       else if (k === "e") this.send("swarm");
-      else if (k === "escape") this.hover = null;
+      else if (k === "escape") this.deselectTower();
       else if (k === "p") {
         if (this.state === "running") this.state = "paused";
         else if (this.state === "paused") this.state = "running";
@@ -730,19 +796,45 @@ class Game {
   }
 
   // ---- AI opponent
+  // Aggression scales with time AND with the score. The maze search is a greedy
+  // path-length maximizer (not serpentine band-filling) so the AI's maze
+  // actually lengthens the route instead of just filling alternate rows.
   updateAI(dt) {
-    // escalating aggression with elapsed time
     const mins = this.gameTime / 60;
     this.aiBuildTimer -= dt;
     if (this.aiBuildTimer <= 0) {
-      this.aiBuildTimer = 1.6;
+      this.aiBuildTimer = clamp(1.6 - mins * 0.15, 0.9, 1.6);  // a touch faster as the game ramps
       this.aiTryBuild();
     }
     this.aiSendTimer -= dt;
     if (this.aiSendTimer <= 0) {
-      this.aiSendTimer = clamp(4.5 - mins * 0.8, 1.6, 4.5);
+      // Send more often when ahead, more slowly when behind (spend on the maze)
+      const ahead = this.ai.lives > this.player.lives * 1.2;
+      const behind = this.ai.lives < this.player.lives * 0.8;
+      const base = clamp(4.5 - mins * 0.8, 1.6, 4.5);
+      this.aiSendTimer = clamp(base * (ahead ? 0.7 : behind ? 1.5 : 1), 1.4, 4.5);
       this.aiTrySend(mins);
     }
+  }
+  // Greedy best-maze cell: among canBuildAt-valid cells, pick the one whose
+  // placement lengthens the spawn→exit path the most (with tie-break toward
+  // the exit row). Computed from the flow field, so it stays valid as the maze grows.
+  bestMazeCell(f) {
+    let bestC = null, bestScore = -Infinity;
+    for (let r = 1; r < GROWS - 1; r++) {
+      for (let c = 0; c < GCOLS; c++) {
+        if (!f.passable(c, r)) continue;
+        if (c === SPAWN_COL && r === 0) continue;
+        if (!f.canBuildAt(c, r)) continue;
+        f.grid[c][r] = true;
+        const d = f.computeDist()[SPAWN_COL][0];
+        f.grid[c][r] = null;
+        if (!isFinite(d)) continue;
+        const score = d * 100 - r;   // longer path wins; tie-break toward exit row
+        if (score > bestScore) { bestScore = score; bestC = { c, r }; }
+      }
+    }
+    return bestC;
   }
   aiTryBuild() {
     const f = this.ai;
@@ -752,24 +844,20 @@ class Game {
     let type = null;
     for (const t of order) { if (TOWERS[t].cost <= budget) { type = t; break; } }
     if (!type) return;
-    // serpentine mazing: alternate leaving a gap column per row band
-    const candidates = [];
-    for (let r = 1; r < GROWS - 1; r++) {
-      const gap = (r % 2 === 0) ? GCOLS - 1 : 0; // leave one side open per row
-      for (let c = 0; c < GCOLS; c++) {
-        if (c === gap) continue;
-        if (f.passable(c, r) && f.canBuildAt(c, r)) candidates.push({ c, r });
-      }
-    }
-    if (!candidates.length) return;
-    // prefer lower rows first (build the maze from the exit up), with light noise
-    candidates.sort((a, b) => (b.r - a.r) + (Math.random() - 0.5));
-    const pick = candidates[0];
+    const pick = this.bestMazeCell(f);
+    if (!pick) return;
     f.build(pick.c, pick.r, type);
   }
   aiTrySend(mins) {
     const f = this.ai;
-    const want = mins < 1 ? ["runner"] : mins < 2.2 ? ["runner", "brute"] : ["runner", "brute", "swarm"];
+    const playerLives = this.player.lives;
+    const playerTowers = this.player.towers.length;
+    let want;
+    if (playerLives <= 6) want = ["swarm", "swarm", "runner", "brute"];  // player nearly dead — go all-in
+    else if (playerTowers >= 8) want = ["swarm", "runner", "brute"];      // swarm punches through
+    else if (mins < 1) want = ["runner"];
+    else if (mins < 2.2) want = ["runner", "brute"];
+    else want = ["runner", "brute", "swarm"];
     const id = want[Math.floor(Math.random() * want.length)];
     const def = SENDS[id];
     if (f.gold >= def.cost) {
@@ -809,6 +897,7 @@ class Game {
   }
 
   updateField(f, dt) {
+    if (f.leakFlash > 0) f.leakFlash = clamp(f.leakFlash - dt * 2.4, 0, 1);
     // move creeps along the flow field
     for (const cr of f.creeps) {
       if (cr.hp <= 0) continue;
@@ -905,6 +994,7 @@ class Game {
 
   onLeak(f, cr) {
     f.lives -= 1;                  // field owner loses a life
+    f.leakFlash = 1;               // red inner-border flash on this side
     // the SENDER earns the leak bounty + a little extra income pressure
     const sender = cr.senderIsPlayer ? this.player : this.ai;
     sender.gold += cr.bounty;
@@ -916,6 +1006,7 @@ class Game {
     let dt = (t - this.last) / 1000;
     this.last = t;
     if (dt > 0.05) dt = 0.05;     // clamp after tab-away
+    this.uiTime += dt;            // idle animation clock — runs even while paused/ready
     if (this.state === "ready") { this.draw(); this.showStartOverlayOnce(); }
     else { this.update(dt); this.draw(); }
     document.getElementById("timer").textContent = formatTime(this.elapsed);
@@ -927,10 +1018,12 @@ class Game {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.drawImage(this.arenaStatic, 0, 0);
+    this.ambientMotes();
     this.drawField(this.player, "YOU", "#60a5fa");
     this.drawField(this.ai, "ENEMY", "#f87171");
     if (this.state === "paused") {
-      ctx.fillStyle = "rgba(13, 16, 24, 0.55)";
+      const breathe = 0.5 + 0.08 * Math.sin(this.uiTime * 2.2);
+      ctx.fillStyle = `rgba(13, 16, 24, ${breathe})`;
       ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "700 34px system-ui, sans-serif";
@@ -942,11 +1035,12 @@ class Game {
     ctx.lineJoin = "round"; ctx.lineCap = "round";
     for (const b of this.bullets) {
       const a = clamp(b.t / b.life, 0, 1);
+      const w = 1.6 + 1.2 * Math.sin(a * Math.PI);   // slight mid-flight swell
       ctx.strokeStyle = rgbaHex(b.color, 0.28 * a);
-      ctx.lineWidth = 6;
+      ctx.lineWidth = 6 * a + 2;
       strokePolyline(ctx, b.points);
       ctx.strokeStyle = rgbaHex(b.color, a);
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2 * w;
       strokePolyline(ctx, b.points);
     }
 
@@ -960,13 +1054,20 @@ class Game {
       } else if (e.type === "spark") {
         if (a > 0.8) {
           ctx.fillStyle = `rgba(255,255,255,${(a - 0.8) / 0.2})`;
-          ctx.beginPath(); ctx.arc(e.x, e.y, 9, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.arc(e.x, e.y, 9 + 6 * (1 - a), 0, Math.PI * 2); ctx.fill();
         }
         ctx.strokeStyle = rgbaHex(e.color, a);
         ctx.lineWidth = 1.4;
         for (const s of e.segs) { ctx.beginPath(); ctx.moveTo(e.x + s.x1, e.y + s.y1); ctx.lineTo(e.x + s.x2, e.y + s.y2); ctx.stroke(); }
       }
     }
+    // soft corner vignette so the two lanes read against the bezel
+    const vig = ctx.createRadialGradient(this.canvas.width / 2, this.canvas.height / 2, this.canvas.height * 0.35,
+      this.canvas.width / 2, this.canvas.height / 2, this.canvas.height * 0.95);
+    vig.addColorStop(0, "rgba(4,7,12,0)");
+    vig.addColorStop(1, "rgba(4,7,12,0.55)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.globalAlpha = 1; ctx.lineWidth = 1; ctx.lineJoin = "miter"; ctx.lineCap = "butt";
   }
 
@@ -975,6 +1076,14 @@ class Game {
 
     // tier 1 — blit the baked board (trace pads, via dots, silkscreen, glyphs)
     ctx.drawImage(f.staticCanvas, 0, 0);
+
+    // leak flash — red inner border on the side that just leaked, fades in ~0.4s
+    if (f.leakFlash > 0) {
+      ctx.strokeStyle = rgbaHex("#f87171", f.leakFlash * 0.9);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(ox + 1, GY + 1, FIELD_W - 2, FIELD_H - 2);
+      ctx.lineWidth = 1;
+    }
 
     // tier 2 — HUD strip (dynamic numbers, hand-drawn glyphs, chrome only)
     ctx.fillStyle = accent; ctx.font = "bold 14px system-ui";
@@ -994,7 +1103,7 @@ class Game {
     ctx.fillText(`${Math.floor(f.gold)}   +${f.income}/s`, sx, statY);
 
     // build hover preview (player only) — dynamic
-    if (f.isPlayer && this.hover && this.state === "running") {
+    if (f.isPlayer && this.hover && this.selectedTower && this.state === "running") {
       const { c, r } = this.hover;
       const ok = f.gold >= TOWERS[this.selectedTower].cost && f.canBuildAt(c, r);
       ctx.fillStyle = ok ? "rgba(74,222,128,0.25)" : "rgba(248,113,113,0.25)";
@@ -1006,16 +1115,22 @@ class Game {
       }
     }
 
-    // towers — chamfered component packages, dynamic (redrawn every frame,
-    // covers whatever trace pad is baked underneath)
+    // towers — chamfered component packages + a slow breathing halo, dynamic
     for (const tw of f.towers) {
+      const cx = ox + tw.c * CELL + CELL / 2, cy = GY + tw.r * CELL + CELL / 2;
+      const pulse = 0.10 + 0.06 * Math.sin(this.uiTime * 2.4 + tw.c * 0.7 + tw.r * 0.5);
+      const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, CELL * 0.72);
+      g.addColorStop(0, rgbaHex(tw.def.color, pulse + 0.12));
+      g.addColorStop(1, rgbaHex(tw.def.color, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(cx, cy, CELL * 0.72, 0, Math.PI * 2); ctx.fill();
       drawTowerPackage(ctx, tw, ox + tw.c * CELL, GY + tw.r * CELL);
     }
 
-    // creeps — radial-gradient blips + fading trail
+    // creeps — radial-gradient blips + fading trail + gentle bob
     for (const cr of f.creeps) {
       if (cr.hp <= 0) continue;
-      drawCreep(ctx, cr, this.gameTime);
+      drawCreep(ctx, cr, this.gameTime, this.uiTime);
     }
     ctx.lineWidth = 1;
   }
