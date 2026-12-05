@@ -84,13 +84,7 @@ function towerTierStats(type, branch, level) {
   const node = level === 1 ? T.branches[branch].tier : T.branches[branch].leaf;
   return { dmg: node.dmg, interval: node.interval, range: node.range, splash: node.splash !== undefined ? node.splash : 0, slow: node.slow !== undefined ? node.slow : 0, color: T.color, name: node.name, desc: node.desc || T.desc };
 }
-function towerUpgradeCost(type, branch, level) {
-  // level 1 = tier-1 branch cost; level 2 = leaf cost in the same branch
-  const node = level === 1 ? TOWERS[type].branches[branch].tier : TOWERS[type].branches[branch].leaf;
-  return node.cost;
-}
 function towerBranchNames(type) { return TOWERS[type].branches.map((b) => b.name); }
-
 // 7 sends in a progressive difficulty arc: cost, hp, speed, bounty and kill all
 // rise; swarm/Brawler/Phoenix carry count > 1. Keys are in the SENDS order.
 const SENDS = {
@@ -127,7 +121,12 @@ function formatTime(ms) {
 }
 
 function loadPB() {
-  try { const v = localStorage.getItem(PB_KEY); return v ? Number(v) : null; } catch { return null; }
+  try {
+    const v = localStorage.getItem(PB_KEY);
+    if (v == null) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;   // a corrupt value must not print NaN forever
+  } catch { return null; }
 }
 function savePB(ms) {
   try { localStorage.setItem(PB_KEY, String(ms)); } catch { /* ignore */ }
@@ -414,10 +413,13 @@ class Field {
     this.leakFlash = 0;       // red inner-border flash on the leaked side
     this.dist = null;         // flow field distances to exit
     this.recompute();
-    // static board layer (tier 1) — painted once by renderStatic(), blitted per frame
+    // static board layer (tier 1) — painted once per field, blitted per frame.
+    // Baked here so the board is correct on the very first frame (ready state),
+    // not only after Start.
     this.staticCanvas = document.createElement("canvas");
     this.staticCanvas.width = 960;
     this.staticCanvas.height = 640;
+    this.renderStatic();
   }
 
   cellCenter(c, r) { return { x: this.ox + c * CELL + CELL / 2, y: GY + r * CELL + CELL / 2 }; }
@@ -530,7 +532,7 @@ class Field {
         y: GY - CELL * 0.5 - i * CELL * 0.7,   // stagger above the field, walk in
         hp, maxHp: hp, speed: def.speed,
         bounty: def.bounty, kill: def.kill, color: def.color,
-        slowUntil: 0, senderIsPlayer,
+        slowUntil: 0, slowAmount: 0.45, senderIsPlayer,
         trail: [],
       });
     }
@@ -736,8 +738,9 @@ class Game {
       this.ai.build(c, r, type);
       this.ai.gold = saved;
     }
-    this.player.renderStatic();
-    this.ai.renderStatic();
+    // Fields bake their own board in the constructor; just clear per-run selection
+    this.selectedTowerRef = null;
+    this.hover = null;
     this.incomeTimer = INCOME_INTERVAL;
     this.aiBuildTimer = 0.8;
     this.aiSendTimer = 4;
@@ -775,7 +778,7 @@ class Game {
       const b = document.createElement("button");
       b.className = "gbtn"; b.dataset.send = id;
       const lbl = d.count > 1 ? `${d.name} ×${d.count}` : d.name;
-      b.innerHTML = `<span class="nm">${d.key} · ${lbl} · ${d.cost}</span><span class="ct">+${d.income}/s</span><span class="ds">${d.hp} hp</span>`;
+      b.innerHTML = `<span class="nm">${d.key} · ${lbl} · ${d.cost}</span><span class="ct">+${d.income}/${INCOME_INTERVAL}s</span><span class="ds">${d.hp} hp</span>`;
       b.onclick = () => this.send(id);
       sb.appendChild(b);
     }
@@ -895,6 +898,9 @@ class Game {
       if (this.selectedTower) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
     });
     window.addEventListener("keydown", (e) => {
+      // leave browser chords alone (Cmd+R reload, Cmd+1..3 tab select) — they are
+      // not game keys, and firing a send/selection on top of them double-actions
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const k = e.key.toLowerCase();
       if (k === "1") this.selectTower("gun");
       else if (k === "2") this.selectTower("frost");
@@ -1064,7 +1070,9 @@ class Game {
     // move creeps along the flow field
     for (const cr of f.creeps) {
       if (cr.hp <= 0) continue;
-      const speed = cr.speed * (this.gameTime < cr.slowUntil ? 0.55 : 1);
+      // slow amount comes from the tower that applied it (frost tiers differ)
+      const slowed = this.gameTime < cr.slowUntil;
+      const speed = cr.speed * (slowed ? 1 - cr.slowAmount : 1);
       // current cell
       let cc = Math.floor((cr.x - f.ox) / CELL);
       let rr = Math.floor((cr.y - GY) / CELL);
@@ -1114,13 +1122,12 @@ class Game {
         }
       } else {
         this.damage(f, target, tw.def.dmg);
-        if (tw.def.slow > 0) target.slowUntil = t + 1.2;
+        if (tw.def.slow > 0) { target.slowUntil = t + 1.2; target.slowAmount = tw.def.slow; }
       }
     }
 
-    // cull dead/leaked
-    f.creeps = f.creeps.filter((c) => c.hp > 0 || c.y <= GY + FIELD_H);
-    f.creeps = f.creeps.filter((c) => !(c.hp <= 0));
+    // cull dead/leaked — leaked creeps already have hp 0 (set in the exit-row step)
+    f.creeps = f.creeps.filter((c) => c.hp > 0);
   }
 
   // maintain a short (<=5 point) fading motion trail, sampled by distance
@@ -1263,7 +1270,7 @@ class Game {
     sx += ctx.measureText(livesTxt).width + 12;
     drawBatteryIcon(ctx, sx, statY, 12);
     sx += 20;
-    ctx.fillText(`${Math.floor(f.gold)}   +${f.income}/s`, sx, statY);
+    ctx.fillText(`${Math.floor(f.gold)}   +${f.income}/${INCOME_INTERVAL}s`, sx, statY);
 
     // selected tower ring (player only) — upgrade target
     if (f.isPlayer && this.selectedTowerRef && this.state === "running") {
