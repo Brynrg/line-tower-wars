@@ -33,6 +33,19 @@ const START_INCOME = 9;
 const START_LIVES = 20;
 const INCOME_INTERVAL = 5;     // seconds
 const PB_KEY = "speedrungames:line-tower-wars:pb";
+const UPGRADE_KEYS = ["z", "x", "c"];   // upgrade hotkeys, in tray order
+
+// Deterministic sim: the game advances in fixed STEP ticks and every random
+// choice that affects the outcome (AI send picks, creep spawn jitter) comes
+// from a PRNG seeded with RUN_SEED. Same seed + same input log = same run, on
+// any machine at any frame rate — which is what lets a run be re-simulated and
+// verified (see Game.replay). Purely visual randomness (bolt jitter, sparks)
+// stays on Math.random and must never feed back into the sim.
+const GAME_VERSION = "1.4.0";
+const STEP = 1 / 60;           // seconds of sim time per tick
+const MAX_FRAME = 0.05;        // most sim time one rendered frame may add (tab-away clamp)
+const RUN_SEED = 0x4c5457;     // every run uses the same seed: times compare skill, not luck
+const MAX_REPLAY_TICKS = 60 * 60 * 30;   // replay guard: 30 minutes of sim time
 
 // Copper Line palette. Functional hues (tower/creep/player accents) are kept
 // 1:1 from the original build — only the board/chrome material changed.
@@ -110,6 +123,9 @@ function mulberry32(seed) {
 
 // ---------------------------------------------------------------- helpers
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+// Sim distance. Math.hypot is implementation-approximated and may differ between
+// JS engines; sqrt of a sum of squares is exactly specified, so replays agree.
+const dist2d = (dx, dy) => Math.sqrt(dx * dx + dy * dy);
 const now = () => performance.now();
 
 function formatTime(ms) {
@@ -401,7 +417,7 @@ function makeSparkBurst(x, y, color) {
 
 // ---------------------------------------------------------------- Field
 class Field {
-  constructor(ox, isPlayer) {
+  constructor(ox, isPlayer, headless = false) {
     this.ox = ox;             // origin x in canvas
     this.isPlayer = isPlayer;
     this.grid = Array.from({ length: GCOLS }, () => new Array(GROWS).fill(null)); // tower or null
@@ -413,6 +429,7 @@ class Field {
     this.leakFlash = 0;       // red inner-border flash on the leaked side
     this.dist = null;         // flow field distances to exit
     this.recompute();
+    if (headless) return;     // replay verification: sim only, no canvas
     // static board layer (tier 1) — painted once per field, blitted per frame.
     // Baked here so the board is correct on the very first frame (ready state),
     // not only after Start.
@@ -477,6 +494,7 @@ class Field {
   }
 
   build(c, r, type) {
+    if (!Object.hasOwn(TOWERS, type)) return false;
     const def = TOWERS[type];
     if (this.towers.length >= TOWER_CAP) return false;
     if (this.gold < def.cost || !this.canBuildAt(c, r)) return false;
@@ -523,12 +541,12 @@ class Field {
 
   // spawn `def.count` creeps of a send type at the top, sent by the other side.
   // hpScale grows with elapsed time so sends stay viable against a grown maze.
-  spawnSend(def, senderIsPlayer, hpScale = 1) {
+  spawnSend(def, senderIsPlayer, hpScale = 1, rng = Math.random) {
     for (let i = 0; i < def.count; i++) {
       const center = this.cellCenter(SPAWN_COL, 0);
       const hp = Math.round(def.hp * hpScale);
       this.creeps.push({
-        x: center.x + (Math.random() - 0.5) * CELL * 0.4,
+        x: center.x + (rng() - 0.5) * CELL * 0.4,
         y: GY - CELL * 0.5 - i * CELL * 0.7,   // stagger above the field, walk in
         hp, maxHp: hp, speed: def.speed,
         bounty: def.bounty, kill: def.kill, color: def.color,
@@ -645,7 +663,14 @@ class Game {
     this.selectedTowerRef = null;   // { c, r } of the specific tower the player is overhauling
     this.hover = null;
     this.state = "ready";       // ready | running | paused | won | lost
-    this.gameTime = 0;          // sim-time seconds — the ONLY clock for gameplay + the timer
+    this.gameTime = 0;          // sim-time seconds (tick * STEP) — the ONLY clock for gameplay + the timer
+    this.tick = 0;              // fixed-step sim ticks since the run started
+    this.acc = 0;               // rendered time not yet consumed by a sim tick
+    this.seed = RUN_SEED;
+    this.rng = mulberry32(this.seed);
+    this.inputs = [];           // this run's player actions: [tick, kind, ...args]
+    this.result = null;         // null | "won" | "lost" — set by step()
+    this.lastReplay = null;     // { v, seed, ticks, inputs } of the last finished run
     this.uiTime = 0;            // wall-clock-ish seconds — drives idle animation
     this.elapsed = 0;
     this.last = now();
@@ -727,9 +752,12 @@ class Game {
   // snowball makes every later strategy hopeless).
   sendHpScale() { return 1 + (this.gameTime / 60) * 0.35; }
 
-  startRun() {
-    this.player = new Field(PX, true);
-    this.ai = new Field(AX, false);
+  // Reset everything the sim reads. No DOM here — Game.replay calls this headless.
+  resetSim(seed, headless = false) {
+    this.seed = seed >>> 0;
+    this.rng = mulberry32(this.seed);
+    this.player = new Field(PX, true, headless);
+    this.ai = new Field(AX, false, headless);
     // The AI starts with a free starter picket so an instant runner-mash rush
     // can't win in the opening seconds before it ever builds.
     for (const [c, r, type] of [[4, 2, "frost"], [3, 4, "gun"], [5, 5, "gun"], [4, 7, "frost"], [3, 9, "gun"], [5, 10, "gun"]]) {
@@ -738,27 +766,96 @@ class Game {
       this.ai.build(c, r, type);
       this.ai.gold = saved;
     }
-    // Fields bake their own board in the constructor; just clear per-run selection
-    this.selectedTowerRef = null;
-    this.hover = null;
     this.incomeTimer = INCOME_INTERVAL;
     this.aiBuildTimer = 0.8;
     this.aiSendTimer = 4;
     this.bullets = [];
     this.effects = [];
+    this.tick = 0;
+    this.acc = 0;
     this.elapsed = 0;
     this.gameTime = 0;
     this.sendReadyAt = 0;
+    this.inputs = [];
+    this.result = null;
+  }
+
+  startRun() {
+    this.resetSim(RUN_SEED);
+    // Fields bake their own board in the constructor; just clear per-run selection
+    this.selectedTowerRef = null;
+    this.hover = null;
     this.state = "running";
     this.hideOverlay();
   }
   end(won) {
     this.state = won ? "won" : "lost";
+    this.lastReplay = { v: GAME_VERSION, seed: this.seed, ticks: this.tick, inputs: this.inputs };
     if (won) {
       if (this.pb == null || this.elapsed < this.pb) { this.pb = this.elapsed; savePB(this.pb); this.renderPB(); this._newPB = true; }
       else this._newPB = false;
     }
     this.showEndOverlay(won);
+  }
+
+  // ---- player actions
+  // The ONLY way the player changes the sim during a run. Each action that
+  // takes effect is logged with the tick it landed on, so the run can be
+  // re-simulated. Arguments are validated because a replay log is untrusted.
+  //   ["b", c, r, type]    build a tower
+  //   ["u", c, r, branch]  upgrade the tower at (c, r)
+  //   ["s", id]            send creeps
+  act(a) {
+    if (!Array.isArray(a)) return false;
+    const kind = a[0];
+    let ok = false;
+    if (kind === "b" || kind === "u") {
+      const c = a[1], r = a[2];
+      if (!Number.isInteger(c) || !Number.isInteger(r) || c < 0 || c >= GCOLS || r < 0 || r >= GROWS) return false;
+      if (kind === "b") ok = this.player.build(c, r, a[3]);
+      else {
+        const tw = this.player.grid[c][r];
+        ok = !!tw && Number.isInteger(a[3]) && this.player.upgradeTower(tw, a[3]);
+      }
+    } else if (kind === "s") {
+      const id = a[1];
+      if (!Object.hasOwn(SENDS, id)) return false;
+      const def = SENDS[id];
+      if (this.gameTime < this.sendReadyAt || this.player.gold < def.cost) return false;
+      this.sendReadyAt = this.gameTime + SEND_COOLDOWN;
+      this.player.gold -= def.cost;
+      this.player.income += def.income;
+      this.ai.spawnSend(def, true, this.sendHpScale(), this.rng);  // your creeps attack the AI field
+      ok = true;
+    }
+    if (ok) this.inputs.push([this.tick, ...a]);
+    return ok;
+  }
+
+  // Re-simulate a finished run from its seed + input log, with no DOM. Returns
+  // what actually happens: { valid, result, ticks, ms }. A leaderboard can
+  // accept a time only when result === "won" and ms matches the claimed time.
+  // opts.maxMs: optional wall-clock budget so a server can bound the work.
+  static replay(rep, opts = {}) {
+    const bad = { valid: false, result: null, ticks: 0, ms: 0 };
+    if (!rep || !Array.isArray(rep.inputs) || !Number.isInteger(rep.seed) || !Number.isInteger(rep.ticks)) return bad;
+    const g = Object.create(Game.prototype);
+    g.resetSim(rep.seed, true);
+    const limit = Math.min(rep.ticks, MAX_REPLAY_TICKS);
+    const deadline = opts.maxMs > 0 ? Date.now() + opts.maxMs : Infinity;
+    let i = 0;
+    while (!g.result && g.tick < limit) {
+      if ((g.tick & 1023) === 0 && Date.now() > deadline) return { ...bad, timedOut: true };
+      while (i < rep.inputs.length) {
+        const a = rep.inputs[i];
+        if (!Array.isArray(a) || !Number.isInteger(a[0]) || a[0] < g.tick) return bad;   // malformed or out of order
+        if (a[0] > g.tick) break;
+        if (!g.act(a.slice(1))) return bad;      // a logged action must have been legal
+        i++;
+      }
+      g.step();
+    }
+    return { valid: true, result: g.result, ticks: g.tick, ms: Math.round(g.tick * STEP * 1000) };
   }
 
   // ---- UI (buttons + overlay)
@@ -805,42 +902,67 @@ class Game {
       b.disabled = this.state !== "running" || this.player.gold < SENDS[b.dataset.send].cost || this.gameTime < this.sendReadyAt;
     });
   }
+  // The tray's DOM is rebuilt only when the selected tower or its tier changes.
+  // Every other frame just flips `disabled` on the existing buttons — rebuilding
+  // per frame replaced the button between mousedown and mouseup, which ate clicks.
   renderUpgradeTray() {
     const tray = document.getElementById("upgradeTray");
     if (!tray) return;
     const ref = this.selectedTowerRef;
     const tw = ref && this.player.grid[ref.c][ref.r];
-    if (!tw || !this.player.grid[tw.c][tw.r]) {
+    if (!tw) {
       this.selectedTowerRef = null;
-      tray.innerHTML = `<span class="tray-empty">Click a placed tower to upgrade it — Lv 1 → 2 (branch) → 3 (leaf)</span>`;
-      tray.classList.add("tray-empty-state");
+      if (this._trayKey !== "empty") {
+        this._trayKey = "empty";
+        tray.innerHTML = `<span class="tray-empty">Click a placed tower to upgrade it — Lv 1 → 2 (branch) → 3 (leaf)</span>`;
+        tray.classList.add("tray-empty-state");
+      }
       return;
     }
-    tray.classList.remove("tray-empty-state");
-    const T = TOWERS[tw.type];
-    const tierName = tw.tier === 0 ? T.name : tw.tier === 1 ? T.branches[tw.branch].tier.name : T.branches[tw.branch].leaf.name;
-    const options = this.player.nextUpgradeOptions(tw);
-    const pips = [1, 2, 3].map((n) => `<span class="pip ${n <= tw.tier + 1 ? "on" : ""}" aria-hidden="true"></span>`).join("");
-    let html = `<div class="tray-head"><span class="tray-name">${T.key} · ${tierName} <span class="tray-lvl">Lv ${tw.tier + 1}/3</span></span><span class="tray-pips">${pips}</span></div>`;
-    if (options.length) {
-      html += `<div class="tray-options">`;
-      for (const o of options) {
-        const afford = this.player.gold >= o.cost && this.state === "running";
+    const key = `${tw.c},${tw.r},${tw.type},${tw.tier},${tw.branch}`;
+    if (key !== this._trayKey) {
+      this._trayKey = key;
+      tray.classList.remove("tray-empty-state");
+      const T = TOWERS[tw.type];
+      const tierName = tw.tier === 0 ? T.name : tw.tier === 1 ? T.branches[tw.branch].tier.name : T.branches[tw.branch].leaf.name;
+      const options = this.player.nextUpgradeOptions(tw);
+      const pips = [1, 2, 3].map((n) => `<span class="pip ${n <= tw.tier + 1 ? "on" : ""}" aria-hidden="true"></span>`).join("");
+      let html = `<div class="tray-head"><span class="tray-name">${T.key} · ${tierName} <span class="tray-lvl">Lv ${tw.tier + 1}/3</span></span><span class="tray-pips">${pips}</span></div>`;
+      if (options.length) {
         const tierLabel = tw.tier === 0 ? "branch" : "leaf";
-        html += `<button class="tray-btn" data-branch="${o.branch}" ${afford ? "" : "disabled"} title="${o.desc}"><span class="tray-name-btn">${o.name}</span><span class="tray-cost">${o.cost}g</span><span class="tray-sub">${tierLabel} · ${o.desc}</span></button>`;
+        html += `<div class="tray-options">`;
+        options.forEach((o, i) => {
+          html += `<button class="tray-btn" data-branch="${o.branch}" data-cost="${o.cost}" title="${o.desc}"><span class="tray-name-btn">${UPGRADE_KEYS[i].toUpperCase()} · ${o.name}</span><span class="tray-cost">${o.cost}g</span><span class="tray-sub">${tierLabel} · ${o.desc}</span></button>`;
+        });
+        html += `</div>`;
+      } else {
+        html += `<div class="tray-options"><span class="tray-max">Max tier — fully upgraded</span></div>`;
       }
-      html += `</div>`;
-    } else {
-      html += `<div class="tray-options"><span class="tray-max">Max tier — fully upgraded</span></div>`;
+      tray.innerHTML = html;
+      tray.querySelectorAll(".tray-btn").forEach((b) => {
+        b.onclick = () => this.upgradeSelected(Number(b.dataset.branch));
+      });
     }
-    tray.innerHTML = html;
-    html && tray.querySelectorAll(".tray-btn").forEach((b) => {
-      b.onclick = () => {
-        const branch = Number(b.dataset.branch);
-        this.player.upgradeTower(tw, branch);
-        this.refreshButtons();
-      };
+    const running = this.state === "running";
+    tray.querySelectorAll(".tray-btn").forEach((b) => {
+      const off = !(running && this.player.gold >= Number(b.dataset.cost));
+      if (b.disabled !== off) b.disabled = off;
     });
+  }
+  // upgrade the selected tower along `branch` (a branch index, as in nextUpgradeOptions)
+  upgradeSelected(branch) {
+    const ref = this.selectedTowerRef;
+    if (!ref || this.state !== "running") return;
+    this.act(["u", ref.c, ref.r, branch]);
+    this.refreshButtons();
+  }
+  // Z / X / C: take the 1st / 2nd / 3rd upgrade offered for the selected tower
+  upgradeHotkey(i) {
+    const ref = this.selectedTowerRef;
+    const tw = ref && this.player.grid[ref.c][ref.r];
+    if (!tw) return;
+    const o = this.player.nextUpgradeOptions(tw)[i];
+    if (o) this.upgradeSelected(o.branch);
   }
   renderPB() { document.getElementById("pb").textContent = this.pb == null ? "PB —" : "PB " + formatTime(this.pb); }
 
@@ -853,7 +975,9 @@ class Game {
   // Fire-and-forget leaderboard submit to the portal (POST /api/runs).
   // Standalone hosting (no portal API) fails silently.
   submitRun() {
-    const body = { slug: "line-tower-wars", ms: Math.round(this.elapsed) };
+    // The portal re-simulates the replay and records the time it reproduces;
+    // `ms` is only what the player saw.
+    const body = { slug: "line-tower-wars", ms: Math.round(this.elapsed), replay: this.lastReplay };
     fetch("/api/runs", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -861,7 +985,10 @@ class Game {
     })
       .then((res) => {
         const el = document.getElementById("lbStatus");
-        if (el && res.ok) el.textContent = "Run submitted to the leaderboard.";
+        if (!el) return;
+        if (res.ok) el.textContent = "Run submitted to the leaderboard.";
+        else if (res.status === 409) el.textContent = "The game was updated — reload to post runs.";
+        else el.textContent = "Run was not accepted by the leaderboard.";
       })
       .catch(() => {});
   }
@@ -895,7 +1022,7 @@ class Game {
       if (!cell) return;
       const occupied = this.player.grid[cell.c][cell.r];
       if (occupied) { this.selectTowerRef(cell); this.refreshButtons(); return; }
-      if (this.selectedTower) { this.player.build(cell.c, cell.r, this.selectedTower); this.refreshButtons(); }
+      if (this.selectedTower) { this.act(["b", cell.c, cell.r, this.selectedTower]); this.refreshButtons(); }
     });
     window.addEventListener("keydown", (e) => {
       // leave browser chords alone (Cmd+R reload, Cmd+1..3 tab select) — they are
@@ -912,6 +1039,7 @@ class Game {
       else if (k === "e") this.send("swarm");
       else if (k === "d") this.send("siege");
       else if (k === "r") this.send("phoenix");
+      else if (UPGRADE_KEYS.includes(k)) this.upgradeHotkey(UPGRADE_KEYS.indexOf(k));
       else if (k === "escape") this.deselectTower();
       else if (k === "p") {
         if (this.state === "running") this.state = "paused";
@@ -925,13 +1053,7 @@ class Game {
 
   send(id) {
     if (this.state !== "running") return;
-    if (this.gameTime < this.sendReadyAt) return;
-    const def = SENDS[id];
-    if (this.player.gold < def.cost) return;
-    this.sendReadyAt = this.gameTime + SEND_COOLDOWN;
-    this.player.gold -= def.cost;
-    this.player.income += def.income;
-    this.ai.spawnSend(def, true, this.sendHpScale());  // your creeps attack the AI field
+    this.act(["s", id]);
     this.refreshButtons();
   }
 
@@ -1027,19 +1149,32 @@ class Game {
     else if (mins < 1) want = ["runner", "dart"];
     else if (mins < 2.2) want = ["runner", "brute"];
     else want = ["runner", "brute", "swarm", "siege"];
-    const id = want[Math.floor(Math.random() * want.length)];
+    const id = want[Math.floor(this.rng() * want.length)];
     const def = SENDS[id];
     if (f.gold >= def.cost) {
       f.gold -= def.cost;
       f.income += def.income;
-      this.player.spawnSend(def, false, this.sendHpScale()); // AI creeps attack the player field
+      this.player.spawnSend(def, false, this.sendHpScale(), this.rng); // AI creeps attack the player field
     }
   }
 
   // ---- simulation
+  // Per rendered frame: bank the frame's time and spend it in whole sim ticks.
   update(dt) {
     if (this.state !== "running") return;
-    this.gameTime += dt;
+    this.acc = Math.min(this.acc + dt, MAX_FRAME);
+    while (this.acc >= STEP && this.state === "running") {
+      this.acc -= STEP;
+      this.step();
+      if (this.result) this.end(this.result === "won");
+    }
+  }
+
+  // One fixed sim tick. Deterministic and DOM-free: reads only sim state + this.rng.
+  step() {
+    const dt = STEP;
+    this.tick++;
+    this.gameTime = this.tick * STEP;
     this.elapsed = this.gameTime * 1000;
 
     this.incomeTimer -= dt;
@@ -1059,10 +1194,8 @@ class Game {
     for (const e of this.effects) e.t -= dt;
     this.effects = this.effects.filter((e) => e.t > 0);
 
-    this.refreshButtons();
-
-    if (this.ai.lives <= 0) this.end(true);
-    else if (this.player.lives <= 0) this.end(false);
+    if (this.ai.lives <= 0) this.result = "won";
+    else if (this.player.lives <= 0) this.result = "lost";
   }
 
   updateField(f, dt) {
@@ -1098,7 +1231,7 @@ class Game {
         else target = f.cellCenter(cc, Math.min(rr + 1, GROWS - 1)); // fallback: nudge downward
       }
       const dx = target.x - cr.x, dy = target.y - cr.y;
-      const dlen = Math.hypot(dx, dy) || 1;
+      const dlen = dist2d(dx, dy) || 1;
       const step = Math.min(speed * dt, dlen);
       cr.x += (dx / dlen) * step;
       cr.y += (dy / dlen) * step;
@@ -1118,7 +1251,7 @@ class Game {
       if (tw.def.splash > 0) {
         for (const cr of f.creeps) {
           if (cr.hp <= 0) continue;
-          if (Math.hypot(cr.x - target.x, cr.y - target.y) <= tw.def.splash) this.damage(f, cr, tw.def.dmg);
+          if (dist2d(cr.x - target.x, cr.y - target.y) <= tw.def.splash) this.damage(f, cr, tw.def.dmg);
         }
       } else {
         this.damage(f, target, tw.def.dmg);
@@ -1144,7 +1277,7 @@ class Game {
     let best = null, bestProg = -Infinity;
     for (const cr of f.creeps) {
       if (cr.hp <= 0) continue;
-      if (Math.hypot(cr.x - tw.x, cr.y - tw.y) > tw.def.range) continue;
+      if (dist2d(cr.x - tw.x, cr.y - tw.y) > tw.def.range) continue;
       // prefer the creep furthest along (closest to exit = lowest dist / highest y)
       const prog = cr.y;
       if (prog > bestProg) { bestProg = prog; best = cr; }
@@ -1175,10 +1308,10 @@ class Game {
     const t = now();
     let dt = (t - this.last) / 1000;
     this.last = t;
-    if (dt > 0.05) dt = 0.05;     // clamp after tab-away
+    if (dt > MAX_FRAME) dt = MAX_FRAME;   // clamp after tab-away
     this.uiTime += dt;            // idle animation clock — runs even while paused/ready
     if (this.state === "ready") { this.draw(); this.showStartOverlayOnce(); }
-    else { this.update(dt); this.draw(); }
+    else { this.update(dt); this.refreshButtons(); this.draw(); }
     document.getElementById("timer").textContent = formatTime(this.elapsed);
     requestAnimationFrame(() => this.loop());
   }
@@ -1322,5 +1455,9 @@ class Game {
   }
 }
 
-// expose a tiny hook for smoke tests, then boot
-window.__ltw = new Game();
+// Headless entry point for run verification (e.g. a leaderboard server that
+// loads this file without a DOM): LTW.replay({ seed, ticks, inputs }).
+globalThis.LTW = { version: GAME_VERSION, step: STEP, seed: RUN_SEED, replay: (rep, opts) => Game.replay(rep, opts) };
+
+// expose a tiny hook for smoke tests, then boot (browser only)
+if (typeof document !== "undefined") window.__ltw = new Game();

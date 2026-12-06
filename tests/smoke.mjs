@@ -96,7 +96,8 @@ function check(label, cond, extra = "") {
   if (cond) console.log(`  ok   ${label}`);
   else { failures++; console.log(`  FAIL ${label}${extra !== "" ? ` — got ${extra}` : ""}`); }
 }
-const frame = () => { g.last -= 16; (rafQueue.shift() || (() => {}))(); };
+// 17 ms per rendered frame = exactly one fixed sim tick (STEP is 1/60 s)
+const frame = () => { g.last -= 17; (rafQueue.shift() || (() => {}))(); };
 function frames(n) { for (let i = 0; i < n; i++) frame(); }
 function key(k, mods = {}) {
   const ev = { key: k, code: "Key" + String(k).toUpperCase(), metaKey: false, ctrlKey: false, altKey: false, preventDefault() {}, ...mods };
@@ -135,6 +136,23 @@ check("tier-1 branch applies", g.player.upgradeTower(tw, 1) === true && tw.tier 
 check("tier-2 leaf applies", g.player.upgradeTower(tw, 1) === true && tw.tier === 2 && tw.def.dmg === 12, tw.def.name);
 check("maxed tower has no further tier", g.player.nextUpgradeOptions(tw).length === 0);
 
+// ---- upgrade tray: built once per selection, not once per frame
+const tray = el("upgradeTray");
+let trayWrites = 0, trayHtml = tray.innerHTML;
+Object.defineProperty(tray, "innerHTML", { get: () => trayHtml, set: (v) => { trayHtml = v; trayWrites++; }, configurable: true });
+g.player.gold = 999;
+check("second tower for the tray test", g.player.build(6, 6, "gun") === true);
+g.selectTowerRef({ c: 6, r: 6 });
+frames(5);
+check("tray is rendered once while the selection is unchanged", trayWrites === 1, String(trayWrites));
+check("tray buttons carry the upgrade hotkey", trayHtml.includes("Z · Rapid"), trayHtml);
+key("x");
+check("X takes the second branch of the selected tower", g.player.grid[6][6].tier === 1 && g.player.grid[6][6].branch === 1, `${g.player.grid[6][6].tier}/${g.player.grid[6][6].branch}`);
+frames(2);
+check("tray re-renders once after the tier changes", trayWrites === 2, String(trayWrites));
+key("z");
+check("Z takes the leaf", g.player.grid[6][6].tier === 2, String(g.player.grid[6][6].tier));
+
 // ---- sends
 g.player.gold = 100;
 const incomeBefore = g.player.income;
@@ -156,7 +174,7 @@ frames(1);
 check("base frost slows 45%", Math.abs(cr.slowAmount - 0.45) < 1e-9, String(cr.slowAmount));
 check("slowed creep actually moves slower", cr.speed * (1 - cr.slowAmount) < cr.speed, String(cr.speed));
 g.player.upgradeTower(frost, 0);            // Deep branch = 55% slow
-g.gameTime = cr.slowUntil + 0.01;
+g.tick = Math.ceil((cr.slowUntil + 0.01) * 60);   // sim time is derived from the tick count
 cr.slowAmount = 0;
 frames(1);
 check("Deep tier slows harder (55%)", Math.abs(cr.slowAmount - 0.55) < 1e-9, String(cr.slowAmount));
@@ -203,6 +221,57 @@ check("end overlay offers a replay button", String(el("overlay").innerHTML).incl
 key(" ");
 check("Space starts a fresh run", g.state === "running" && g.elapsed < 1000 && g.ai.lives === 20, `${g.state}/${g.elapsed}/${g.ai.lives}`);
 check("restart keeps the stored PB on screen", /^PB /.test(el("pb").textContent), el("pb").textContent);
+
+// ---- determinism: the same seed + input log replays to the same run
+// Play a scripted run through the same act()/step() path the browser uses.
+function scripted(script) {
+  g.startRun();
+  while (!g.result && g.tick < 60 * 600) {
+    for (const a of script[g.tick] || []) g.act(a);
+    g.step();
+  }
+  return { result: g.result, ticks: g.tick, inputs: g.inputs.slice(), seed: g.seed };
+}
+const script = {};
+[[2, 3], [3, 3], [4, 3], [5, 3], [6, 3]].forEach(([c, r], i) => { script[30 + i * 400] = [["b", c, r, "gun"]]; });
+for (let t = 600; t < 60 * 600; t += 240) (script[t] ||= []).push(["s", "runner"]);
+script[2500] = [...(script[2500] || []), ["u", 2, 3, 0]];
+const runA = scripted(script);
+const runB = scripted(script);
+check("scripted run reaches a result", runA.result === "won" || runA.result === "lost", String(runA.result));
+check("scripted run logged its inputs", runA.inputs.length > 5, String(runA.inputs.length));
+check("same inputs give the same run twice", runA.result === runB.result && runA.ticks === runB.ticks, `${runA.ticks} vs ${runB.ticks}`);
+const LTW = globalThis.LTW;
+const verA = LTW.replay({ seed: runA.seed, ticks: runA.ticks, inputs: runA.inputs });
+check("headless replay reproduces result and tick count", verA.valid && verA.result === runA.result && verA.ticks === runA.ticks, JSON.stringify(verA));
+check("replay reports the run time in ms", verA.ms === Math.round(runA.ticks * 1000 / 60), String(verA.ms));
+const short = LTW.replay({ seed: runA.seed, ticks: runA.ticks - 100, inputs: runA.inputs });
+check("a claimed time shorter than the real run does not replay to a result", short.result === null, JSON.stringify(short));
+const forged = LTW.replay({ seed: runA.seed, ticks: 600, inputs: [[0, "s", "phoenix"]] });
+check("an unaffordable logged action is rejected", forged.valid === false, JSON.stringify(forged));
+const junk = LTW.replay({ seed: runA.seed, ticks: 600, inputs: [[0, "b", 99, 0, "gun"], [0, "s", "constructor"]] });
+check("malformed actions are rejected, not crashed on", junk.valid === false, JSON.stringify(junk));
+const frameRates = [5, 16.7, 33, 49];   // ms per rendered frame — sim must not care
+g.startRun(); g.state = "running";
+check("a fresh run starts at tick 0", g.tick === 0 && g.inputs.length === 0, `${g.tick}/${g.inputs.length}`);
+for (const ms of frameRates) { g.last -= ms; (rafQueue.shift() || (() => {}))(); }
+check("slow and fast frames spend time in whole ticks", Number.isInteger(g.tick) && Math.abs(g.gameTime - g.tick / 60) < 1e-12, `${g.tick}/${g.gameTime}`);
+
+// -- leaderboard submit carries the replay; replay honours a time budget
+const realFetch = globalThis.fetch;
+let posted = null;
+globalThis.fetch = (url, init) => { posted = { url, body: JSON.parse(init.body) }; return Promise.resolve({ ok: true, status: 200 }); };
+g.lastReplay = { v: LTW.version, seed: runA.seed, ticks: runA.ticks, inputs: runA.inputs };
+g.submitRun();
+globalThis.fetch = realFetch;
+check("submit posts to the portal leaderboard", posted && posted.url === "/api/runs" && posted.body.slug === "line-tower-wars", JSON.stringify(posted && posted.url));
+check("submit includes the replay log", posted && posted.body.replay && posted.body.replay.v === LTW.version && posted.body.replay.inputs.length === runA.inputs.length, JSON.stringify(posted && posted.body.replay && posted.body.replay.v));
+const realNow = Date.now;
+let fakeT = 0;
+Date.now = () => (fakeT += 1000);
+const slow = LTW.replay({ seed: runA.seed, ticks: runA.ticks, inputs: runA.inputs }, { maxMs: 1500 });
+Date.now = realNow;
+check("replay stops when it runs past its time budget", slow.valid === false && slow.timedOut === true, JSON.stringify(slow));
 
 console.log(failures === 0 ? "\n✓ smoke: all checks passed" : `\n✗ smoke: ${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
